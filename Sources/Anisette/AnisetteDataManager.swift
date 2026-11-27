@@ -8,7 +8,9 @@
 
 import Foundation
 import Crypto
-import AnisetteKit
+#if canImport(AnisetteToolkit)
+import AnisetteToolkit
+#endif
 
 public enum AnisetteMode: Sendable, Equatable, Codable, Hashable {
     case remote(server: URL)
@@ -207,7 +209,7 @@ public enum AnisetteError: LocalizedError, Sendable {
         case .decompressionFailed(let reason):
             return "Failed to decompress On-Device Anisette archive: \(reason)"
         case .missingRequiredLibs(let names):
-            return "Required ADI shared libraries (\(names.joined(separator: ", "))) were not found in the extracted archive."
+            return "Required CoreADI binaries (\(names.joined(separator: ", "))) were not found."
         case .appGroupContainerNotFound:
             return "Shared App Group container URL could not be resolved."
         case .providerNotReady(let reason):
@@ -236,12 +238,22 @@ public final class AnisetteDataManager: @unchecked Sendable {
     public static let shared = AnisetteDataManager()
 
     public static func validateLibrariesExist(at directory: URL) -> Bool {
-        AnisetteClient.validateLibrariesExist(at: directory)
+        #if canImport(AnisetteToolkit)
+        return AnisetteBinaryManager.areBinariesReady(in: directory)
+        #else
+        let fm = FileManager.default
+        return Constants.Anisette.Libraries.requiredNames.allSatisfy {
+            fm.fileExists(atPath: directory.appendingPathComponent($0).path)
+        }
+        #endif
     }
 
     public var activeMode: AnisetteMode?
     public let baseAnisetteDirectory: URL
-    private var localProvider: AnisetteClient?
+    #if canImport(AnisetteToolkit)
+    private let odaLock = NSLock()
+    private var toolkitClient: AnisetteToolkit.AnisetteClient?
+    #endif
     private var isCaching: Bool = false
 
     private struct RemoteAnisetteCacheEntry {
@@ -252,7 +264,7 @@ public final class AnisetteDataManager: @unchecked Sendable {
         let timestamp: Date
     }
     private var remoteCache: RemoteAnisetteCacheEntry?
-    
+
     public func clearCache() {
         remoteCache = nil
     }
@@ -301,14 +313,14 @@ public final class AnisetteDataManager: @unchecked Sendable {
     }
 
     public var libsDir: URL {
-        if AnisetteClient.validateLibrariesExist(at: localLibsDir) {
+        if Self.validateLibrariesExist(at: localLibsDir) {
             return localLibsDir
         }
         return remoteLibsDir
     }
 
     public func isReady() -> Bool {
-        AnisetteClient.validateLibrariesExist(at: libsDir)
+        Self.validateLibrariesExist(at: libsDir)
     }
 
     public static func validateServer(url: URL, strict: Bool = false) async -> Bool {
@@ -404,7 +416,7 @@ public final class AnisetteDataManager: @unchecked Sendable {
     }
 
     public static func safeTimeZoneAbbreviation(for timeZone: TimeZone, date: Date = Date()) -> String {
-        AnisetteKit.safeTimeZoneAbbreviation(for: timeZone, date: date)
+        SideSign.safeTimeZoneAbbreviation(for: timeZone, date: date)
     }
 
     public static func toHTTPHeaders(data: AnisetteData) -> [String: String] {
@@ -422,87 +434,474 @@ public final class AnisetteDataManager: @unchecked Sendable {
             throw AnisetteError.modeNotConfigured
         }
 
-        if case .remote(let serverURL) = resolvedMode {
+        switch resolvedMode {
+        case .remote(let serverURL):
             if let cache = remoteCache,
                cache.serverURL == serverURL,
                cache.identifier == identifier,
-               Date().timeIntervalSince(cache.timestamp) < Constants.Anisette.remoteCacheDuration 
-            {
+               Date().timeIntervalSince(cache.timestamp) < Constants.Anisette.remoteCacheDuration {
                 debugLog("[AnisetteDataManager] Reusing cached remote Anisette data for \(serverURL.absoluteString) (age: \(String(format: "%.1fs", Date().timeIntervalSince(cache.timestamp))))")
                 return (cache.data, cache.newAdiBlob)
             }
-        }
 
-        let clientInfo = headers?.clientInfo ?? Constants.Anisette.defaultClientInfo
-        let client = try await getClient(for: resolvedMode, clientInfo: clientInfo)
-
-        do {
-            let (rawHeaders, newBlob) = try await client.getAnisetteData(
-                identifier: identifier,
-                storage: .memory(existingBlob: existingAdiBlob),
-                headers: headers
-            )
-
-            let anisetteData = try Self.validateAndCreateAnisetteData(from: rawHeaders)
-
-            if case .remote(let serverURL) = resolvedMode {
+            do {
+                let result = try await fetchFromRemoteServer(
+                    serverURL: serverURL,
+                    identifier: identifier,
+                    existingAdiBlob: existingAdiBlob,
+                    headers: headers,
+                    onError: onError
+                )
                 remoteCache = RemoteAnisetteCacheEntry(
                     serverURL: serverURL,
                     identifier: identifier,
-                    data: anisetteData,
-                    newAdiBlob: newBlob,
+                    data: result.data,
+                    newAdiBlob: result.newAdiBlob,
                     timestamp: Date()
                 )
+                return result
+            } catch {
+                if remoteCache?.serverURL == serverURL {
+                    remoteCache = nil
+                }
+                if let errorHandler = onError {
+                    let shouldContinue = try await errorHandler(error)
+                    if !shouldContinue { throw error }
+                }
+                throw error
             }
 
-            return (anisetteData, newBlob)
-        } catch {
-            if case .remote(let serverURL) = resolvedMode, remoteCache?.serverURL == serverURL {
-                remoteCache = nil
-            }
-            if let errorHandler = onError {
-                let shouldContinue = try await errorHandler(error)
-                guard shouldContinue else {
-                    throw error
-                }
-            }
-            throw error
+        case .localODA(let libDir, let prov):
+            return try await fetchFromOnDeviceToolkit(
+                binsDir: libDir,
+                storageDir: prov ?? provisioningDir,
+                ipswOverrideURL: nil,
+                existingAdiBlob: existingAdiBlob,
+                headers: headers
+            )
+
+        case .remoteODA(let sourceURL, _):
+            let ipswOverride: URL? = sourceURL.pathExtension.lowercased() == "ipsw" ? sourceURL : nil
+            return try await fetchFromOnDeviceToolkit(
+                binsDir: libsDir,
+                storageDir: provisioningDir,
+                ipswOverrideURL: ipswOverride,
+                existingAdiBlob: existingAdiBlob,
+                headers: headers
+            )
         }
     }
 
-    private func getClient(for mode: AnisetteMode, clientInfo: String) async throws -> AnisetteClient {
-        switch mode {
-        case .remote(let server):
-            try FileManager.default.createDirectory(at: provisioningDir, withIntermediateDirectories: true)
-            return try AnisetteClient(
-                provisioningDir: provisioningDir,
-                clientInfo: clientInfo,
-                userAgent: Constants.Anisette.defaultUserAgent,
-                lookupURL: Constants.Anisette.URLs.grandSlamLookup,
-                requiredLibraries: Constants.Anisette.Libraries.requiredNames,
-                provider: RemoteAnisetteDataProvider(serverURL: server)
-            )
+    // MARK: - On-Device Anisette via AnisetteToolkit (Unicorn ARM64 TCI, ZERO JIT, Apple CDN IPSW)
 
-        case .localODA(let libDir, let prov):
-            let targetProvDir = prov ?? provisioningDir
-            try FileManager.default.createDirectory(at: targetProvDir, withIntermediateDirectories: true)
-            return try AnisetteClient(
-                provisioningDir: targetProvDir,
-                clientInfo: clientInfo,
-                userAgent: Constants.Anisette.defaultUserAgent,
-                lookupURL: Constants.Anisette.URLs.grandSlamLookup,
-                requiredLibraries: Constants.Anisette.Libraries.requiredNames,
-                libraryDirectoryResolver: { libDir }
-            )
+    private func fetchFromOnDeviceToolkit(
+        binsDir: URL,
+        storageDir: URL,
+        ipswOverrideURL: URL?,
+        existingAdiBlob: Data?,
+        headers: AnisetteRequestHeaders?
+    ) async throws -> (data: AnisetteData, newAdiBlob: Data?) {
+        #if canImport(AnisetteToolkit)
+        let fm = FileManager.default
+        try fm.createDirectory(at: binsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: storageDir, withIntermediateDirectories: true)
 
-        case .remoteODA(let sourceURL, let fallbackURL):
-            try FileManager.default.createDirectory(at: libsDir, withIntermediateDirectories: true)
-            try FileManager.default.createDirectory(at: provisioningDir, withIntermediateDirectories: true)
-            if !AnisetteClient.validateLibrariesExist(at: libsDir, requiredLibraries: Constants.Anisette.Libraries.requiredNames) {
-                try await setupFromRemote(serverSourceURL: sourceURL, fallbackODAURL: fallbackURL, clientInfo: clientInfo)
-            }
-            return try await ensureProviderLoaded(clientInfo: clientInfo)
+        // Restore persisted adi.pb from Keychain if not yet on disk
+        let adiFileURL = storageDir.appendingPathComponent("adi.pb")
+        let hadAdiBefore = fm.fileExists(atPath: adiFileURL.path)
+        if !hadAdiBefore, let blob = existingAdiBlob, !blob.isEmpty {
+            try? blob.write(to: adiFileURL, options: .atomic)
         }
+
+        let detected = AnisetteDeviceIdentity.current(storageDirectory: storageDir)
+        let client = getOrCreateToolkitClient(
+            binsDir: binsDir,
+            storageDir: storageDir,
+            detected: detected,
+            headers: headers
+        )
+
+        if !client.isReady {
+            let source: AnisetteBinarySource
+            if AnisetteBinaryManager.areBinariesReady(in: binsDir) {
+                source = .localDirectory(binsDir)
+            } else if let ipswURL = ipswOverrideURL {
+                source = .appleOfficialIPSW(url: ipswURL)
+            } else {
+                source = .appleOfficialIPSW()
+            }
+            debugLog("[AnisetteDataManager] Preparing On-Device AnisetteToolkit (Unicorn TCI) from \(source)...")
+            try await client.prepareAndInitialize(from: source)
+        }
+
+        var customDict: [String: String] = [:]
+        if let ci = headers?.clientInfo, !ci.isEmpty { customDict["X-Mme-Client-Info"] = ci }
+        if let devId = headers?.deviceID, !devId.isEmpty { customDict["X-Mme-Device-Id"] = devId }
+        if let lu = headers?.localUserID, !lu.isEmpty { customDict["X-Apple-I-MD-LU"] = lu }
+        if let rinfo = headers?.routingInfo, !rinfo.isEmpty { customDict["X-Apple-I-MD-RINFO"] = rinfo }
+        if let serial = headers?.serialNumber, !serial.isEmpty { customDict["X-Apple-I-SRL-NO"] = serial }
+        if let loc = headers?.locale, !loc.isEmpty { customDict["X-Apple-Locale"] = loc }
+        if let tz = headers?.timeZone, !tz.isEmpty { customDict["X-Apple-I-TimeZone"] = tz }
+
+        let generated = try await client.getAnisetteData(
+            dsid: 0,
+            autoProvision: true,
+            customHeaders: customDict
+        )
+
+        var freshBlob: Data? = nil
+        if let diskBlob = try? Data(contentsOf: adiFileURL), !diskBlob.isEmpty,
+           diskBlob != existingAdiBlob {
+            freshBlob = diskBlob
+        }
+
+        let resolvedUA = (headers?.userAgent?.isEmpty == false ? headers?.userAgent : nil) ?? client.config.userAgent
+        let result = AnisetteData(
+            machineID: generated.machineID,
+            oneTimePassword: generated.oneTimePassword,
+            localUserID: generated.localUserID,
+            routingInfo: String(generated.routingInfo),
+            deviceID: generated.deviceUniqueIdentifier,
+            serialNumber: generated.deviceSerialNumber,
+            clientInfo: generated.deviceDescription,
+            userAgent: resolvedUA,
+            clientTime: generated.clientTimeString,
+            locale: generated.locale,
+            timeZone: generated.timeZone
+        )
+        return (result, freshBlob)
+        #else
+        throw AnisetteError.providerNotReady("On-device CoreADI Anisette is only supported on Apple platforms.")
+        #endif
+    }
+
+    #if canImport(AnisetteToolkit)
+    private func getOrCreateToolkitClient(
+        binsDir: URL,
+        storageDir: URL,
+        detected: AnisetteDeviceIdentity,
+        headers: AnisetteRequestHeaders?
+    ) -> AnisetteToolkit.AnisetteClient {
+        odaLock.lock()
+        defer { odaLock.unlock() }
+        if let existing = toolkitClient,
+           existing.config.binariesDirectory.standardizedFileURL == binsDir.standardizedFileURL,
+           existing.config.storageDirectory.standardizedFileURL == storageDir.standardizedFileURL {
+            return existing
+        }
+        let resolvedDeviceID = (headers?.deviceID?.isEmpty == false ? headers?.deviceID : nil) ?? detected.deviceID
+        let resolvedLocalUserID = (headers?.localUserID?.isEmpty == false ? headers?.localUserID : nil)
+            ?? AnisetteClientConfig.sha256HexUpper(resolvedDeviceID)
+        let resolvedClientInfo = (headers?.clientInfo?.isEmpty == false ? headers?.clientInfo : nil) ?? detected.clientInfo
+        let resolvedUserAgent = (headers?.userAgent?.isEmpty == false ? headers?.userAgent : nil) ?? detected.userAgent
+        let resolvedLocale = (headers?.locale?.isEmpty == false ? headers?.locale : nil) ?? detected.locale
+        let resolvedTimeZone = (headers?.timeZone?.isEmpty == false ? headers?.timeZone : nil) ?? detected.timeZone
+        let resolvedSerial = (headers?.serialNumber?.isEmpty == false ? headers?.serialNumber : nil) ?? "0"
+        let resolvedRinfo = headers?.routingInfo.flatMap(UInt64.init) ?? AnisetteClientConfig.defaultRoutingInfo
+
+        let config = AnisetteClientConfig(
+            binariesDirectory: binsDir,
+            storageDirectory: storageDir,
+            deviceID: resolvedDeviceID,
+            localUserID: resolvedLocalUserID,
+            clientInfo: resolvedClientInfo,
+            userAgent: resolvedUserAgent,
+            serialNumber: resolvedSerial,
+            locale: resolvedLocale,
+            timeZone: resolvedTimeZone,
+            defaultRoutingInfo: resolvedRinfo
+        )
+        let client = AnisetteToolkit.AnisetteClient(config: config)
+        toolkitClient = client
+        return client
+    }
+    #endif
+
+    // MARK: - Remote Anisette Server (V3 + V1 Fallback)
+
+    private func fetchFromRemoteServer(
+        serverURL: URL,
+        identifier: UUID,
+        existingAdiBlob: Data?,
+        headers: AnisetteRequestHeaders?,
+        onError: (@Sendable (Error) async throws -> Bool)?
+    ) async throws -> (data: AnisetteData, newAdiBlob: Data?) {
+        let provider = RemoteAnisetteDataProvider(serverURL: serverURL)
+        let idBytes = withUnsafeBytes(of: identifier.uuid) { Array($0) }
+        var serverClientInfo = headers?.clientInfo ?? Constants.Anisette.defaultClientInfo
+        var serverUserAgent = headers?.userAgent ?? Constants.Anisette.defaultUserAgent
+        var isV3Server = false
+
+        // Probe /v3/client_info
+        let baseURL = serverURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if let infoURL = URL(string: "\(baseURL)/v3/client_info") {
+            var infoReq = URLRequest(url: infoURL)
+            infoReq.timeoutInterval = Constants.Anisette.remoteRequestTimeout
+            infoReq.cachePolicy = .reloadIgnoringLocalCacheData
+            if let (data, resp) = try? await URLSession.shared.data(for: infoReq),
+               let http = resp as? HTTPURLResponse, http.isSuccess,
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                if let ci = json["client_info"] as? String, !ci.isEmpty {
+                    serverClientInfo = ci
+                    isV3Server = true
+                }
+                if let ua = json["user_agent"] as? String, !ua.isEmpty {
+                    serverUserAgent = ua
+                    isV3Server = true
+                }
+            }
+        }
+
+        var currentBlob = existingAdiBlob ?? Data()
+        var freshBlob: Data? = nil
+
+        if isV3Server {
+            if currentBlob.isEmpty {
+                let provisioned = try await provisionRemoteV3(
+                    provider: provider,
+                    identifier: identifier,
+                    idBytes: idBytes,
+                    clientInfo: serverClientInfo,
+                    userAgent: serverUserAgent,
+                    headers: headers
+                )
+                currentBlob = provisioned
+                freshBlob = provisioned
+            }
+
+            do {
+                let resp = try await provider.getAnisetteHeaders(
+                    libDir: "",
+                    provisioningDir: "",
+                    identifier: idBytes,
+                    adiPb: Array(currentBlob)
+                )
+                let data = buildAnisetteData(
+                    from: resp,
+                    identifier: identifier,
+                    fallbackClientInfo: serverClientInfo,
+                    fallbackUserAgent: serverUserAgent,
+                    headers: headers
+                )
+                return (data, freshBlob)
+            } catch {
+                // Re-provision once if existing adi_pb was rejected/expired
+                if freshBlob == nil {
+                    let provisioned = try await provisionRemoteV3(
+                        provider: provider,
+                        identifier: identifier,
+                        idBytes: idBytes,
+                        clientInfo: serverClientInfo,
+                        userAgent: serverUserAgent,
+                        headers: headers
+                    )
+                    let resp = try await provider.getAnisetteHeaders(
+                        libDir: "",
+                        provisioningDir: "",
+                        identifier: idBytes,
+                        adiPb: Array(provisioned)
+                    )
+                    let data = buildAnisetteData(
+                        from: resp,
+                        identifier: identifier,
+                        fallbackClientInfo: serverClientInfo,
+                        fallbackUserAgent: serverUserAgent,
+                        headers: headers
+                    )
+                    return (data, provisioned)
+                }
+                throw error
+            }
+        } else {
+            // V1 legacy server warning callback
+            let v1Err = AnisetteError.outdatedV1Server(server: serverURL, reason: "V3 /v3/client_info unavailable")
+            if let handler = onError {
+                let ok = try await handler(v1Err)
+                if !ok { throw v1Err }
+            }
+            let resp = try await provider.getAnisetteHeaders(
+                libDir: "",
+                provisioningDir: "",
+                identifier: idBytes,
+                adiPb: []
+            )
+            let data = buildAnisetteData(
+                from: resp,
+                identifier: identifier,
+                fallbackClientInfo: serverClientInfo,
+                fallbackUserAgent: serverUserAgent,
+                headers: headers
+            )
+            return (data, nil)
+        }
+    }
+
+    private func provisionRemoteV3(
+        provider: RemoteAnisetteDataProvider,
+        identifier: UUID,
+        idBytes: [UInt8],
+        clientInfo: String,
+        userAgent: String,
+        headers: AnisetteRequestHeaders?
+    ) async throws -> Data {
+        var startURL = AnisetteConstants.URLs.startProvisioning
+        var finishURL = AnisetteConstants.URLs.finishProvisioning
+
+        // 1. Lookup GrandSlam URLs
+        let lookupReq = makeProvisioningRequest(
+            url: Constants.Anisette.URLs.grandSlamLookup,
+            method: "GET",
+            identifier: identifier,
+            clientInfo: clientInfo,
+            userAgent: userAgent,
+            headers: headers
+        )
+        if let (lookupData, lookupResp) = try? await URLSession.shared.data(for: lookupReq),
+           let http = lookupResp as? HTTPURLResponse, http.isSuccess,
+           let plist = try? PropertyListSerialization.propertyList(from: lookupData, options: [], format: nil) as? [String: Any],
+           let urls = plist["urls"] as? [String: String] {
+            if let s = urls["midStartProvisioning"], let u = URL(string: s) { startURL = u }
+            if let f = urls["midFinishProvisioning"], let u = URL(string: f) { finishURL = u }
+        }
+
+        // 2. Request SPIM
+        var startReq = makeProvisioningRequest(
+            url: startURL,
+            method: "POST",
+            identifier: identifier,
+            clientInfo: clientInfo,
+            userAgent: userAgent,
+            headers: headers
+        )
+        startReq.httpBody = try PropertyListSerialization.data(
+            fromPropertyList: ["Header": [String: Any](), "Request": [String: Any]()],
+            format: .xml,
+            options: 0
+        )
+        let (startData, startResp) = try await URLSession.shared.data(for: startReq)
+        guard let startHTTP = startResp as? HTTPURLResponse, startHTTP.isSuccess else {
+            let code = (startResp as? HTTPURLResponse)?.safeStatusCode ?? -1
+            throw AnisetteError.badServerResponse(statusCode: code, payload: "GrandSlam startMachineProvisioning failed")
+        }
+        guard let startPlist = try PropertyListSerialization.propertyList(from: startData, options: [], format: nil) as? [String: Any],
+              let startBody = startPlist["Response"] as? [String: Any],
+              let spimB64 = startBody["spim"] as? String,
+              let spim = Data(base64Encoded: spimB64), !spim.isEmpty else {
+            throw AnisetteError.invalidAnisetteData
+        }
+
+        // 3. Remote v3 WebSocket startProvision -> CPIM
+        let (cpim, session) = try await provider.startProvision(
+            libDir: "",
+            provisioningDir: "",
+            identifier: idBytes,
+            spim: Array(spim)
+        )
+
+        // 4. Send CPIM to Apple -> PTM + TK
+        var finishReq = makeProvisioningRequest(
+            url: finishURL,
+            method: "POST",
+            identifier: identifier,
+            clientInfo: clientInfo,
+            userAgent: userAgent,
+            headers: headers
+        )
+        finishReq.httpBody = try PropertyListSerialization.data(
+            fromPropertyList: [
+                "Header": [String: Any](),
+                "Request": ["cpim": cpim.base64EncodedString()]
+            ],
+            format: .xml,
+            options: 0
+        )
+        let (finData, finResp) = try await URLSession.shared.data(for: finishReq)
+        guard let finHTTP = finResp as? HTTPURLResponse, finHTTP.isSuccess else {
+            let code = (finResp as? HTTPURLResponse)?.safeStatusCode ?? -1
+            throw AnisetteError.badServerResponse(statusCode: code, payload: "GrandSlam finishMachineProvisioning failed")
+        }
+        guard let finPlist = try PropertyListSerialization.propertyList(from: finData, options: [], format: nil) as? [String: Any],
+              let finBody = finPlist["Response"] as? [String: Any],
+              let ptmB64 = finBody["ptm"] as? String, let ptm = Data(base64Encoded: ptmB64),
+              let tkB64 = finBody["tk"] as? String, let tk = Data(base64Encoded: tkB64) else {
+            throw AnisetteError.invalidAnisetteData
+        }
+
+        // 5. Remote v3 WebSocket endProvision -> adi.pb
+        return try await provider.endProvision(
+            libDir: "",
+            provisioningDir: "",
+            identifier: idBytes,
+            session: session,
+            ptm: Array(ptm),
+            tk: Array(tk)
+        )
+    }
+
+    private func makeProvisioningRequest(
+        url: URL,
+        method: String,
+        identifier: UUID,
+        clientInfo: String,
+        userAgent: String,
+        headers: AnisetteRequestHeaders?
+    ) -> URLRequest {
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.timeoutInterval = Constants.Anisette.remoteRequestTimeout
+        let devID = (headers?.deviceID?.isEmpty == false ? headers?.deviceID : nil) ?? identifier.uuidString.uppercased()
+        let lu = (headers?.localUserID?.isEmpty == false ? headers?.localUserID : nil) ?? computeSHA256HexUpper(devID)
+        let fmt = ISO8601DateFormatter()
+        fmt.timeZone = TimeZone(secondsFromGMT: 0)
+        fmt.formatOptions = [.withInternetDateTime]
+
+        req.setValue("text/x-xml-plist", forHTTPHeaderField: "Content-Type")
+        req.setValue("*/*", forHTTPHeaderField: "Accept")
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue(clientInfo, forHTTPHeaderField: "X-MMe-Client-Info")
+        req.setValue(devID, forHTTPHeaderField: "X-Mme-Device-Id")
+        req.setValue(lu, forHTTPHeaderField: "X-Apple-I-MD-LU")
+        req.setValue(headers?.serialNumber ?? "0", forHTTPHeaderField: "X-Apple-I-SRL-NO")
+        req.setValue(headers?.locale ?? "en_US", forHTTPHeaderField: "X-Apple-Locale")
+        req.setValue(headers?.timeZone ?? Self.safeTimeZoneAbbreviation(for: .current), forHTTPHeaderField: "X-Apple-I-TimeZone")
+        req.setValue(fmt.string(from: Date()), forHTTPHeaderField: "X-Apple-I-Client-Time")
+        return req
+    }
+
+    private func buildAnisetteData(
+        from resp: AnisetteDataResponse,
+        identifier: UUID,
+        fallbackClientInfo: String,
+        fallbackUserAgent: String,
+        headers: AnisetteRequestHeaders?
+    ) -> AnisetteData {
+        let fmt = ISO8601DateFormatter()
+        fmt.timeZone = TimeZone(secondsFromGMT: 0)
+        fmt.formatOptions = [.withInternetDateTime]
+
+        let devID = resp.deviceID ?? headers?.deviceID ?? identifier.uuidString.uppercased()
+        let lu = resp.localUserID ?? headers?.localUserID ?? computeSHA256HexUpper(devID)
+        let rinfo = resp.routingInfo ?? headers?.routingInfo ?? "17106176"
+        let serial = resp.serialNumber ?? headers?.serialNumber ?? "0"
+        let ci = resp.clientInfo ?? headers?.clientInfo ?? fallbackClientInfo
+        let ua = resp.userAgent ?? headers?.userAgent ?? fallbackUserAgent
+        let ctime = resp.clientTime ?? fmt.string(from: Date())
+        let locale = resp.locale ?? headers?.locale ?? "en_US"
+        let tz = resp.timeZone ?? headers?.timeZone ?? Self.safeTimeZoneAbbreviation(for: .current)
+
+        return AnisetteData(
+            machineID: resp.machineID,
+            oneTimePassword: resp.oneTimePassword,
+            localUserID: lu,
+            routingInfo: rinfo,
+            deviceID: devID,
+            serialNumber: serial,
+            clientInfo: ci,
+            userAgent: ua,
+            clientTime: ctime,
+            locale: locale,
+            timeZone: tz
+        )
     }
 
     public func fetchAnisetteDataWithFailover(
@@ -609,7 +1008,11 @@ public final class AnisetteDataManager: @unchecked Sendable {
         return try JSONDecoder().decode(ODAInfo.self, from: odaData)
     }
 
-    public func downloadAndCacheLibs(from oda: ODAInfo, targetDirectory: URL? = nil, clientInfo: String = Constants.Anisette.defaultClientInfo) async throws {
+    public func downloadAndCacheLibs(
+        from oda: ODAInfo,
+        targetDirectory: URL? = nil,
+        clientInfo: String = Constants.Anisette.defaultClientInfo
+    ) async throws {
         guard !isCaching else {
             while isCaching {
                 try await Task.sleep(nanoseconds: Constants.Anisette.cachingPollingDelayNanoseconds)
@@ -620,99 +1023,50 @@ public final class AnisetteDataManager: @unchecked Sendable {
         defer { isCaching = false }
 
         let libDir = targetDirectory ?? remoteLibsDir
-        let prov = provisioningDir
         let fm = FileManager.default
-
         try fm.createDirectory(at: libDir, withIntermediateDirectories: true)
-        try fm.createDirectory(at: prov, withIntermediateDirectories: true)
+        try fm.createDirectory(at: provisioningDir, withIntermediateDirectories: true)
 
-        let zipData = try await resolveZipData(from: oda)
-
-        if let expectedSHA = oda.sha256, !expectedSHA.isEmpty {
-            let zipSHA = computeSHA256(data: zipData)
-            if zipSHA.caseInsensitiveCompare(expectedSHA) != .orderedSame {
-                debugLog("[AnisetteDataManager] SHA-256 mismatch (expected: \(expectedSHA), actual: \(zipSHA)). Proceeding with extraction.")
-            }
+        #if canImport(AnisetteToolkit)
+        let source: AnisetteBinarySource
+        if let urlStr = oda.url, let url = URL(string: urlStr), url.pathExtension.lowercased() == "ipsw" {
+            source = .appleOfficialIPSW(url: url)
+        } else {
+            source = .appleOfficialIPSW()
         }
-
-        let tempZipURL = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".zip")
-        try zipData.write(to: tempZipURL, options: .atomic)
-        defer { try? fm.removeItem(at: tempZipURL) }
-
-        try fm.unzipArchive(at: tempZipURL, to: libDir)
-
-        guard AnisetteClient.validateLibrariesExist(at: libDir, requiredLibraries: Constants.Anisette.Libraries.requiredNames) else {
-            throw AnisetteError.missingRequiredLibs(Constants.Anisette.Libraries.requiredNames)
-        }
-
-        self.localProvider = try AnisetteClient(
-            provisioningDir: prov,
-            clientInfo: clientInfo,
-            userAgent: Constants.Anisette.defaultUserAgent,
-            lookupURL: Constants.Anisette.URLs.grandSlamLookup,
-            requiredLibraries: Constants.Anisette.Libraries.requiredNames,
-            libraryDirectoryResolver: { libDir }
-        )
+        _ = try await AnisetteBinaryManager.ensureBinaries(from: source, destinationDirectory: libDir)
+        #else
+        throw AnisetteError.providerNotReady("On-device CoreADI binary extraction is only supported on Apple platforms.")
+        #endif
     }
 
-    private func resolveZipData(from oda: ODAInfo) async throws -> Data {
-        if let inlineBase64 = oda.base64Payload,
-           let decoded = Data(base64Encoded: inlineBase64.trimmingCharacters(in: .whitespacesAndNewlines), options: .ignoreUnknownCharacters) {
-            return decoded
-        }
-        guard let urlStr = oda.url, let downloadURL = URL(string: urlStr) else {
-            throw AnisetteError.downloadFailed("No valid URL or Base64 payload in ODA configuration.")
-        }
-        var request = URLRequest(url: downloadURL)
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        let (downloadedData, response) = try await URLSession.shared.data(for: request)
-        guard let httpResp = response as? HTTPURLResponse, httpResp.isSuccess else {
-            let status = (response as? HTTPURLResponse)?.safeStatusCode ?? -1
-            throw AnisetteError.downloadFailed("Package download failed with HTTP \(status)")
-        }
-        if let rawString = String(data: downloadedData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           let decoded = Data(base64Encoded: rawString, options: .ignoreUnknownCharacters) {
-            return decoded
-        }
-        return downloadedData
-    }
-
-    public func setupFromRemote(serverSourceURL: URL, fallbackODAURL: URL? = nil, force: Bool = false, clientInfo: String = Constants.Anisette.defaultClientInfo) async throws {
+    public func setupFromRemote(
+        serverSourceURL: URL,
+        fallbackODAURL: URL? = nil,
+        force: Bool = false,
+        clientInfo: String = Constants.Anisette.defaultClientInfo
+    ) async throws {
         let targetLibDir = remoteLibsDir
-        if !force && AnisetteClient.validateLibrariesExist(at: targetLibDir, requiredLibraries: Constants.Anisette.Libraries.requiredNames) {
-            debugLog("[AnisetteDataManager] Remote libraries already present in \(targetLibDir.path), using cache.")
+        if !force && Self.validateLibrariesExist(at: targetLibDir) {
+            debugLog("[AnisetteDataManager] CoreADI binaries already cached in \(targetLibDir.path).")
             return
         }
-        let odaInfo = try await fetchODAInfo(from: serverSourceURL, fallbackODAURL: fallbackODAURL)
-        try await downloadAndCacheLibs(from: odaInfo, targetDirectory: targetLibDir, clientInfo: clientInfo)
+        #if canImport(AnisetteToolkit)
+        let source: AnisetteBinarySource = serverSourceURL.pathExtension.lowercased() == "ipsw"
+            ? .appleOfficialIPSW(url: serverSourceURL)
+            : .appleOfficialIPSW()
+        _ = try await AnisetteBinaryManager.ensureBinaries(
+            from: source,
+            destinationDirectory: targetLibDir,
+            forceRedownload: force
+        )
+        #else
+        throw AnisetteError.providerNotReady("On-device CoreADI binary extraction is only supported on Apple platforms.")
+        #endif
     }
 
-    public func ensureProviderLoaded(clientInfo: String = Constants.Anisette.defaultClientInfo) async throws -> AnisetteClient {
-        if let existing = self.localProvider {
-            return existing
-        }
-
-        let libDir = libsDir
-        let prov = provisioningDir
-
-        if AnisetteClient.validateLibrariesExist(at: libDir, requiredLibraries: Constants.Anisette.Libraries.requiredNames) {
-            let provider = try AnisetteClient(
-                provisioningDir: prov,
-                clientInfo: clientInfo,
-                userAgent: Constants.Anisette.defaultUserAgent,
-                lookupURL: Constants.Anisette.URLs.grandSlamLookup,
-                requiredLibraries: Constants.Anisette.Libraries.requiredNames,
-                libraryDirectoryResolver: { libDir }
-            )
-            self.localProvider = provider
-            return provider
-        }
-
-        throw AnisetteError.providerNotReady("ADI shared libraries missing locally at: \(libDir.path)")
-    }
-
-    private func computeSHA256(data: Data) -> String {
-        let digest = SHA256.hash(data: data)
-        return digest.map { String(format: "%02x", $0) }.joined()
+    private func computeSHA256HexUpper(_ input: String) -> String {
+        let digest = SHA256.hash(data: Data(input.utf8))
+        return digest.map { String(format: "%02X", $0) }.joined()
     }
 }

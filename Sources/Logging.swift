@@ -7,7 +7,9 @@
 //
 
 import Foundation
-import AnisetteKit
+#if canImport(AnisetteToolkit)
+import AnisetteToolkit
+#endif
 
 public enum SideSignLogging {
     public private(set) nonisolated(unsafe) static var isLoggingEnabled = false
@@ -16,7 +18,9 @@ public enum SideSignLogging {
         defer { debugLog("[SideSign] setLogging(\(enabled)) completed") }
         debugLog("[SideSign] setLogging(\(enabled)) invoked")
         isLoggingEnabled = enabled
-        AnisetteKitLogging.setLogging(enabled)
+        #if canImport(AnisetteToolkit)
+        AnisetteClient.setLogging(enabled)
+        #endif
     }
 }
 

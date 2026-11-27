@@ -7,7 +7,6 @@
 //
 
 import Foundation
-import AnisetteKit
 
 public enum Constants {
     // https://gsa.apple.com/grandslam/GsService2

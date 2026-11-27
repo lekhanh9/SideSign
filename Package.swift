@@ -2,6 +2,18 @@
 
 import PackageDescription
 
+#if canImport(Darwin)
+let anisettePackageDeps: [Package.Dependency] = [
+    .package(url: "https://github.com/lekhanh9/AnisetteToolkit.git", branch: "master")
+]
+let anisetteTargetDeps: [Target.Dependency] = [
+    "AnisetteToolkit"
+]
+#else
+let anisettePackageDeps: [Package.Dependency] = []
+let anisetteTargetDeps: [Target.Dependency] = []
+#endif
+
 let package = Package(
     name: "SideSign",
     platforms: [
@@ -31,17 +43,10 @@ let package = Package(
 
     dependencies: [
         .package(url: "https://github.com/apple/swift-crypto.git",    exact: "4.3.1"),
-
         .package(url: "https://github.com/mahee96/CodeSignKit.git",   branch: "main"),
         .package(url: "https://github.com/mahee96/GSACryptoKit.git",  branch: "main"),
         .package(url: "https://github.com/SideStore/libdeflate",      branch: "master"),
-        .package(url: "https://github.com/lekhanh9/AnisetteKit.git", branch: "main"),
-
-//        .package(name: "CodeSignKit",  path: "../../local/CodeSignKit"),
-//        .package(name: "GSACryptoKit", path: "../../local/GSACryptoKit"),
-//        .package(name: "libdeflate",   path: "../../local/libdeflate"),
-//        .package(name: "AnisetteKit",   path: "../../local/AnisetteKit")
-    ],
+    ] + anisettePackageDeps,
 
     targets: [
         .target(
@@ -49,10 +54,9 @@ let package = Package(
             dependencies: [
                 .product(name: "libdeflate", package: "libdeflate"),
                 .product(name: "Crypto", package: "swift-crypto"),
-                "AnisetteKit",
                 "CodeSignKit",
                 "GSACryptoKit"
-            ],
+            ] + anisetteTargetDeps,
             path: "Sources"
         ),
         .executableTarget(
@@ -61,7 +65,6 @@ let package = Package(
                 "SideSign",
                 "CodeSignKit",
                 "GSACryptoKit",
-                "AnisetteKit",
                 .product(name: "Crypto", package: "swift-crypto")
             ],
             path: "CLI"
