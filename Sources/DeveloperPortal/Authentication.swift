@@ -28,23 +28,7 @@ public extension DeveloperPortal {
         debugLog("[SideSign] Starting authenticate...")
         verboseLog("[SideSign] Authenticating Apple ID: \(sanitizedAppleID)")
 
-        let clientDictionary: [String: any Sendable] = [
-            "bootstrap": true,
-            "icscrec": true,
-            "pbe": false,
-            "prkgen": true,
-            "svct": customHeaders.grandSlam.service,
-            "loc": anisetteData.locale,
-            "X-Apple-Locale": anisetteData.locale,
-            "X-Apple-I-MD": anisetteData.oneTimePassword,
-            "X-Apple-I-MD-M": anisetteData.machineID,
-            "X-Mme-Device-Id": anisetteData.deviceID,
-            "X-Apple-I-MD-LU": anisetteData.localUserID,
-            "X-Apple-I-MD-RINFO": anisetteData.routingInfo,
-            "X-Apple-I-SRL-NO": anisetteData.serialNumber,
-            "X-Apple-I-Client-Time": anisetteData.clientTime,
-            "X-Apple-I-TimeZone": anisetteData.timeZone
-        ]
+        let clientDictionary = buildClientDictionary(anisetteData: anisetteData)
 
         guard let srpClient = SRPClient(),
               let publicKey = srpClient.startAuthentication()
@@ -281,23 +265,7 @@ public extension DeveloperPortal {
         }
 
         let tokenAnisette = (try? await anisetteRefresher?()) ?? anisetteData
-        let tokenClientDictionary: [String: any Sendable] = [
-            "bootstrap": true,
-            "icscrec": true,
-            "pbe": false,
-            "prkgen": true,
-            "svct": customHeaders.grandSlam.service,
-            "loc": tokenAnisette.locale,
-            "X-Apple-Locale": tokenAnisette.locale,
-            "X-Apple-I-MD": tokenAnisette.oneTimePassword,
-            "X-Apple-I-MD-M": tokenAnisette.machineID,
-            "X-Mme-Device-Id": tokenAnisette.deviceID,
-            "X-Apple-I-MD-LU": tokenAnisette.localUserID,
-            "X-Apple-I-MD-RINFO": tokenAnisette.routingInfo,
-            "X-Apple-I-SRL-NO": tokenAnisette.serialNumber,
-            "X-Apple-I-Client-Time": tokenAnisette.clientTime,
-            "X-Apple-I-TimeZone": tokenAnisette.timeZone
-        ]
+        let tokenClientDictionary = buildClientDictionary(anisetteData: tokenAnisette)
 
         let appTokensParameters: [String: any Sendable] = [
             "app": [app],
@@ -331,6 +299,32 @@ public extension DeveloperPortal {
         return AuthSession(account: account, session: session)
     }
 
+    private func buildClientDictionary(anisetteData: AnisetteData) -> [String: any Sendable] {
+        // Apple GrandSlam GsService2 expects X-Apple-I-MD-RINFO inside cpd as an integer (<integer>),
+        // matching native AuthKit / ReProvision _grandSlamClientData behavior.
+        let trimmedRinfo = anisetteData.routingInfo.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rinfoValue: any Sendable = Int64(trimmedRinfo) ?? anisetteData.routingInfo
+        return [
+            "bootstrap": true,
+            "icscrec": true,
+            "pbe": false,
+            "prkgen": true,
+            "svct": customHeaders.grandSlam.service,
+            "loc": anisetteData.locale,
+            "X-Apple-Locale": anisetteData.locale,
+            "X-Apple-I-Locale": anisetteData.locale,
+            "X-Apple-I-MD": anisetteData.oneTimePassword,
+            "X-Apple-I-MD-M": anisetteData.machineID,
+            "X-Mme-Device-Id": anisetteData.deviceID,
+            "X-Apple-I-MD-LU": anisetteData.localUserID,
+            "X-Apple-I-MD-RINFO": rinfoValue,
+            "X-Apple-I-SRL-NO": anisetteData.serialNumber,
+            "X-Apple-I-Client-Time": anisetteData.clientTime,
+            "X-Apple-I-TimeZone": anisetteData.timeZone,
+            "X-MMe-Client-Info": anisetteData.clientInfo
+        ]
+    }
+
     func sendAuthenticationRequest(parameters requestParameters: [String: any Sendable], anisetteData: AnisetteData) async throws -> [String: any Sendable] {
         let requestURL = Constants.URLs.grandSlamAuth
         let h = customHeaders
@@ -346,11 +340,12 @@ public extension DeveloperPortal {
         request.httpMethod = "POST"
         request.httpBody = plistData
 
+        let gsUserAgent = !h.grandSlam.userAgent.isEmpty ? h.grandSlam.userAgent : anisetteData.userAgent
         let headers: [String: String] = [
             "Content-Type": "text/x-xml-plist",
             "X-MMe-Client-Info": anisetteData.clientInfo,
             "Accept": "*/*",
-            "User-Agent": !anisetteData.userAgent.isEmpty ? anisetteData.userAgent : h.grandSlam.userAgent,
+            "User-Agent": gsUserAgent,
             "Connection": "close"
         ]
         headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
@@ -888,7 +883,7 @@ public extension DeveloperPortal {
         verifyRequest.httpMethod = "POST"
         verifyRequest.httpBody = Data()
         verifyRequest.setValue(code, forHTTPHeaderField: "security-code")
-        let ua = !context.anisetteData.userAgent.isEmpty ? context.anisetteData.userAgent : customHeaders.grandSlam.userAgent
+        let ua = !customHeaders.grandSlam.userAgent.isEmpty ? customHeaders.grandSlam.userAgent : context.anisetteData.userAgent
         verifyRequest.setValue(ua, forHTTPHeaderField: "User-Agent")
         verifyRequest.setValue(context.dsid, forHTTPHeaderField: "X-Apple-I-DSID")
 
