@@ -506,12 +506,11 @@ public final class AnisetteDataManager: @unchecked Sendable {
         try fm.createDirectory(at: binsDir, withIntermediateDirectories: true)
         try fm.createDirectory(at: storageDir, withIntermediateDirectories: true)
 
-        // Restore persisted adi.pb from Keychain if not yet on disk
-        let adiFileURL = storageDir.appendingPathComponent("adi.pb")
-        let hadAdiBefore = fm.fileExists(atPath: adiFileURL.path)
-        if !hadAdiBefore, let blob = existingAdiBlob, !blob.isEmpty {
-            try? blob.write(to: adiFileURL, options: .atomic)
-        }
+        // CoreADI (`adid`) stores adi.pb under `storageDir/Library/adi.pb`
+        let adiLibraryDir = storageDir.appendingPathComponent("Library", isDirectory: true)
+        try fm.createDirectory(at: adiLibraryDir, withIntermediateDirectories: true)
+        let adiFileURL = adiLibraryDir.appendingPathComponent("adi.pb")
+        let legacyAdiFileURL = storageDir.appendingPathComponent("adi.pb")
 
         let detected = AnisetteDeviceIdentity.current(storageDirectory: storageDir)
         let client = getOrCreateToolkitClient(
@@ -520,6 +519,25 @@ public final class AnisetteDataManager: @unchecked Sendable {
             detected: detected,
             headers: headers
         )
+
+        if let blob = existingAdiBlob, !blob.isEmpty {
+            if !fm.fileExists(atPath: adiFileURL.path) {
+                try? blob.write(to: adiFileURL, options: .atomic)
+            }
+        } else {
+            // Keychain has no adi.pb (fresh install or user tapped Reset adi.pb):
+            // remove any stale on-disk adi.pb so CoreADI provisions cleanly with current ClientInfo.
+            if fm.fileExists(atPath: adiFileURL.path) {
+                try? fm.removeItem(at: adiFileURL)
+            }
+            if fm.fileExists(atPath: legacyAdiFileURL.path) {
+                try? fm.removeItem(at: legacyAdiFileURL)
+            }
+            if client.isReady {
+                client.eraseProvisioning(dsid: AnisetteClientConfig.anonymousMachineDSID)
+                client.eraseProvisioning(dsid: 0)
+            }
+        }
 
         if !client.isReady {
             let source: AnisetteBinarySource
@@ -535,7 +553,11 @@ public final class AnisetteDataManager: @unchecked Sendable {
         }
 
         var customDict: [String: String] = [:]
-        if let ci = headers?.clientInfo, !ci.isEmpty { customDict["X-Mme-Client-Info"] = ci }
+        if let ci = headers?.clientInfo, !ci.isEmpty {
+            customDict["X-MMe-Client-Info"] = ci
+            customDict["X-Mme-Client-Info"] = ci
+        }
+        if let ua = headers?.userAgent, !ua.isEmpty { customDict["User-Agent"] = ua }
         if let devId = headers?.deviceID, !devId.isEmpty { customDict["X-Mme-Device-Id"] = devId }
         if let lu = headers?.localUserID, !lu.isEmpty { customDict["X-Apple-I-MD-LU"] = lu }
         if let rinfo = headers?.routingInfo, !rinfo.isEmpty { customDict["X-Apple-I-MD-RINFO"] = rinfo }
@@ -550,7 +572,8 @@ public final class AnisetteDataManager: @unchecked Sendable {
         )
 
         var freshBlob: Data? = nil
-        if let diskBlob = try? Data(contentsOf: adiFileURL), !diskBlob.isEmpty,
+        let persistedURL = fm.fileExists(atPath: adiFileURL.path) ? adiFileURL : legacyAdiFileURL
+        if let diskBlob = try? Data(contentsOf: persistedURL), !diskBlob.isEmpty,
            diskBlob != existingAdiBlob {
             freshBlob = diskBlob
         }
@@ -591,9 +614,9 @@ public final class AnisetteDataManager: @unchecked Sendable {
         }
         let resolvedDeviceID = (headers?.deviceID?.isEmpty == false ? headers?.deviceID : nil) ?? detected.deviceID
         let resolvedLocalUserID = (headers?.localUserID?.isEmpty == false ? headers?.localUserID : nil)
-            ?? AnisetteClientConfig.sha256HexUpper(resolvedDeviceID)
-        let resolvedClientInfo = (headers?.clientInfo?.isEmpty == false ? headers?.clientInfo : nil) ?? detected.clientInfo
-        let resolvedUserAgent = (headers?.userAgent?.isEmpty == false ? headers?.userAgent : nil) ?? detected.userAgent
+            ?? Data(resolvedDeviceID.utf8).base64EncodedString()
+        let resolvedClientInfo = (headers?.clientInfo?.isEmpty == false ? headers?.clientInfo : nil) ?? Constants.Anisette.defaultClientInfo
+        let resolvedUserAgent = (headers?.userAgent?.isEmpty == false ? headers?.userAgent : nil) ?? Constants.Anisette.defaultUserAgent
         let resolvedLocale = (headers?.locale?.isEmpty == false ? headers?.locale : nil) ?? detected.locale
         let resolvedTimeZone = (headers?.timeZone?.isEmpty == false ? headers?.timeZone : nil) ?? detected.timeZone
         let resolvedSerial = (headers?.serialNumber?.isEmpty == false ? headers?.serialNumber : nil) ?? "0"

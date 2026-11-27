@@ -21,7 +21,8 @@ public extension DeveloperPortal {
                       xcodeVersion: String,
                       machinePassword: String? = nil,
                       accountRepairHandler: DeveloperPortal.AccountRepairHandler = DeveloperPortal.defaultAccountRepairHandler,
-                      verificationHandler: DeveloperPortal.VerificationHandler? = nil) async throws -> AuthSession
+                      verificationHandler: DeveloperPortal.VerificationHandler? = nil,
+                      anisetteRefresher: (@Sendable () async throws -> AnisetteData)? = nil) async throws -> AuthSession
     {
         let sanitizedAppleID = unsanitizedAppleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         debugLog("[SideSign] Starting authenticate...")
@@ -219,15 +220,17 @@ public extension DeveloperPortal {
                     verificationHandler: verificationHandler,
                     codeAlreadySent: pushedCode
                 )
+                let refreshedAnisette = (try? await anisetteRefresher?()) ?? anisetteData
                 return try await PushedCodeState.$handled.withValue(PushedCodeState.handled || pushedCode) {
                     try await authenticate(
                         appleID: unsanitizedAppleID,
                         password: password,
-                        anisetteData: anisetteData,
+                        anisetteData: refreshedAnisette,
                         xcodeVersion: xcodeVersion,
                         machinePassword: machinePassword,
                         accountRepairHandler: accountRepairHandler,
-                        verificationHandler: verificationHandler
+                        verificationHandler: verificationHandler,
+                        anisetteRefresher: anisetteRefresher
                     )
                 }
 
@@ -277,11 +280,30 @@ public extension DeveloperPortal {
             throw DeveloperPortalError.authenticationHandshakeFailed(cause: "Failed to compute apptokens checksum")
         }
 
+        let tokenAnisette = (try? await anisetteRefresher?()) ?? anisetteData
+        let tokenClientDictionary: [String: any Sendable] = [
+            "bootstrap": true,
+            "icscrec": true,
+            "pbe": false,
+            "prkgen": true,
+            "svct": customHeaders.grandSlam.service,
+            "loc": tokenAnisette.locale,
+            "X-Apple-Locale": tokenAnisette.locale,
+            "X-Apple-I-MD": tokenAnisette.oneTimePassword,
+            "X-Apple-I-MD-M": tokenAnisette.machineID,
+            "X-Mme-Device-Id": tokenAnisette.deviceID,
+            "X-Apple-I-MD-LU": tokenAnisette.localUserID,
+            "X-Apple-I-MD-RINFO": tokenAnisette.routingInfo,
+            "X-Apple-I-SRL-NO": tokenAnisette.serialNumber,
+            "X-Apple-I-Client-Time": tokenAnisette.clientTime,
+            "X-Apple-I-TimeZone": tokenAnisette.timeZone
+        ]
+
         let appTokensParameters: [String: any Sendable] = [
             "app": [app],
             "c": c,
             "checksum": checksum,
-            "cpd": clientDictionary,
+            "cpd": tokenClientDictionary,
             "o": "apptokens",
             "t": idmsToken,
             "u": dsid
@@ -291,14 +313,14 @@ public extension DeveloperPortal {
             app: app,
             parameters: appTokensParameters,
             sessionKey: sessionKey,
-            anisetteData: anisetteData,
+            anisetteData: tokenAnisette,
             context: twoFactorAuthContext,
             verificationHandler: verificationHandler
         )
         let session = Session(
             dsid: dsid,
             authToken: fetchedToken.token,
-            anisetteData: anisetteData,
+            anisetteData: tokenAnisette,
             xcodeVersion: xcodeVersion,
             machinePassword: machinePassword,
             creationDate: fetchedToken.creationDate,
