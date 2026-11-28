@@ -311,16 +311,40 @@ public extension DeveloperPortal {
         return AuthSession(account: account, session: session)
     }
 
+    internal func sanitizeHTTPHeaderValue(_ value: String) -> String {
+        value
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+
+    internal func developerPortalClientInfo(from raw: String) -> String {
+        let sanitized = sanitizeHTTPHeaderValue(raw)
+        let isMacClaim = sanitized.contains("<Mac") || sanitized.contains("Mac OS X;")
+        if !isMacClaim {
+            return AnisetteConstants.defaultClientInfo
+        }
+        if sanitized.contains("<macOS;") {
+            return sanitized.replacingOccurrences(of: "<macOS;", with: "<Mac OS X;")
+        }
+        return sanitized
+    }
+
     private func macClaimedAnisette(from base: AnisetteData) -> AnisetteData {
-        let isMacClaim = base.clientInfo.contains("<Mac") || base.clientInfo.contains("Mac OS X;")
+        let sanitized = sanitizeHTTPHeaderValue(base.clientInfo)
+        let isMacClaim = sanitized.contains("<Mac") || sanitized.contains("Mac OS X;")
         let normalizedClientInfo: String
         let normalizedUserAgent: String
         if !isMacClaim {
             normalizedClientInfo = AnisetteConstants.defaultClientInfo
             normalizedUserAgent = AnisetteConstants.defaultUserAgent
-        } else if base.clientInfo.contains("<macOS;") {
-            normalizedClientInfo = base.clientInfo.replacingOccurrences(of: "<macOS;", with: "<Mac OS X;")
-            normalizedUserAgent = base.userAgent
+        } else if sanitized.contains("<macOS;") {
+            normalizedClientInfo = sanitized.replacingOccurrences(of: "<macOS;", with: "<Mac OS X;")
+            normalizedUserAgent = sanitizeHTTPHeaderValue(base.userAgent)
+        } else if sanitized != base.clientInfo {
+            normalizedClientInfo = sanitized
+            normalizedUserAgent = sanitizeHTTPHeaderValue(base.userAgent)
         } else {
             return base
         }
@@ -344,6 +368,7 @@ public extension DeveloperPortal {
         // matching native AuthKit / ReProvision _grandSlamClientData behavior.
         let trimmedRinfo = anisetteData.routingInfo.trimmingCharacters(in: .whitespacesAndNewlines)
         let rinfoValue: any Sendable = Int64(trimmedRinfo) ?? anisetteData.routingInfo
+        let safeClientInfo = sanitizeHTTPHeaderValue(anisetteData.clientInfo)
         return [
             "bootstrap": true,
             "icscrec": true,
@@ -361,7 +386,7 @@ public extension DeveloperPortal {
             "X-Apple-I-SRL-NO": anisetteData.serialNumber,
             "X-Apple-I-Client-Time": anisetteData.clientTime,
             "X-Apple-I-TimeZone": anisetteData.timeZone,
-            "X-MMe-Client-Info": anisetteData.clientInfo
+            "X-MMe-Client-Info": safeClientInfo
         ]
     }
 
@@ -387,14 +412,16 @@ public extension DeveloperPortal {
         let isAppTokens = (requestParameters["o"] as? String) == "apptokens"
         let gsUserAgent: String
         if isAppTokens {
-            gsUserAgent = !anisetteData.userAgent.isEmpty ? anisetteData.userAgent : AnisetteConstants.defaultUserAgent
+            let ua = sanitizeHTTPHeaderValue(anisetteData.userAgent)
+            gsUserAgent = !ua.isEmpty ? ua : AnisetteConstants.defaultUserAgent
         } else {
-            gsUserAgent = !h.grandSlam.userAgent.isEmpty ? h.grandSlam.userAgent : anisetteData.userAgent
+            let ua = sanitizeHTTPHeaderValue(!h.grandSlam.userAgent.isEmpty ? h.grandSlam.userAgent : anisetteData.userAgent)
+            gsUserAgent = !ua.isEmpty ? ua : AnisetteConstants.defaultUserAgent
         }
         var headers: [String: String] = [
             "Content-Type": "text/xml",
             "Accept": "text/x-xml-plist",
-            "X-MMe-Client-Info": anisetteData.clientInfo,
+            "X-MMe-Client-Info": sanitizeHTTPHeaderValue(anisetteData.clientInfo),
             "X-Apple-I-MD-M": anisetteData.machineID,
             "X-Mme-Device-Id": anisetteData.deviceID,
             "User-Agent": gsUserAgent,
@@ -1064,7 +1091,7 @@ public extension DeveloperPortal {
             "X-Apple-I-MD": a.oneTimePassword,
             "X-Apple-I-MD-M": a.machineID,
             "X-Mme-Device-Id": a.deviceID,
-            "X-MMe-Client-Info": a.clientInfo,
+            "X-MMe-Client-Info": sanitizeHTTPHeaderValue(a.clientInfo),
             "X-Apple-I-MD-LU": a.localUserID,
             "X-Apple-I-MD-RINFO": a.routingInfo,
             "X-Apple-I-SRL-NO": a.serialNumber,
