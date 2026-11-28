@@ -17,6 +17,10 @@ public struct Session: Sendable, Codable, Equatable, Hashable {
     public var creationDate: Date?
     public var expirationDate: Date?
     public var timeToLive: TimeInterval?
+    public var idmsToken: String?
+    public var petToken: String?
+    public var sessionKey: Data?
+    public var tokenCookie: Data?
 
     public var isValid: Bool {
         guard let expirationDate = expirationDate else { return true }
@@ -35,7 +39,11 @@ public struct Session: Sendable, Codable, Equatable, Hashable {
         machinePassword: String? = nil,
         creationDate: Date? = nil,
         expirationDate: Date? = nil,
-        timeToLive: TimeInterval? = nil
+        timeToLive: TimeInterval? = nil,
+        idmsToken: String? = nil,
+        petToken: String? = nil,
+        sessionKey: Data? = nil,
+        tokenCookie: Data? = nil
     ) {
         self.dsid = dsid
         self.authToken = authToken
@@ -45,5 +53,9 @@ public struct Session: Sendable, Codable, Equatable, Hashable {
         self.creationDate = creationDate
         self.expirationDate = expirationDate
         self.timeToLive = timeToLive
+        self.idmsToken = idmsToken
+        self.petToken = petToken
+        self.sessionKey = sessionKey
+        self.tokenCookie = tokenCookie
     }
 }

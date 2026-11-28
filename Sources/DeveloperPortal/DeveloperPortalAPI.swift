@@ -102,6 +102,10 @@ public protocol DeveloperPortalAPI: Sendable {
                       accountRepairHandler: DeveloperPortal.AccountRepairHandler,
                       verificationHandler: DeveloperPortal.VerificationHandler?) async throws -> AuthSession
 
+    func refreshAuthToken(session currentSession: Session,
+                          anisetteData: AnisetteData?,
+                          verificationHandler: DeveloperPortal.VerificationHandler?) async throws -> Session
+
     func fetchAccount(session: Session) async throws -> Account
     func fetchTeams(for account: Account, session: Session) async throws -> [Team]
     
@@ -181,6 +185,16 @@ public extension DeveloperPortalAPI {
             anisetteData: anisetteData, xcodeVersion: xcodeVersion, 
             machinePassword: machinePassword, 
             accountRepairHandler: accountRepairHandler, 
+            verificationHandler: verificationHandler
+        )
+    }
+
+    func refreshAuthToken(session currentSession: Session,
+                          anisetteData: AnisetteData? = nil,
+                          verificationHandler: DeveloperPortal.VerificationHandler? = nil) async throws -> Session {
+        try await refreshAuthToken(
+            session: currentSession,
+            anisetteData: anisetteData,
             verificationHandler: verificationHandler
         )
     }
@@ -360,7 +374,10 @@ public final class DeveloperPortal: DeveloperPortalAPI, Sendable {
                 }
             }
             debugLog("[SideSign] sendRequest server returned 0 bytes (HTTP \(statusCode))")
-            throw ServerError.badServerResponse(reason: "Server returned empty response (Content-Length: 0)", jsonPayload: "0 bytes")
+            if statusCode == HTTPStatusCodes.unauthorized {
+                throw ServerError.underlyingError(code: 1100, message: HTTPStatusCodes.localizedDescription(for: statusCode))
+            }
+            throw ServerError.badServerResponse(reason: "Server returned empty response (HTTP \(statusCode), Content-Length: 0)", jsonPayload: "0 bytes")
         }
 
         if let payloadString = formatPayload(data) {
@@ -475,7 +492,10 @@ public final class DeveloperPortal: DeveloperPortalAPI, Sendable {
                 }
             }
             debugLog("[SideSign] sendServicesRequest server returned 0 bytes (HTTP \(statusCode))")
-            throw ServerError.badServerResponse(reason: "Server returned empty response", jsonPayload: "0 bytes")
+            if statusCode == HTTPStatusCodes.unauthorized {
+                throw ServerError.underlyingError(code: 1100, message: HTTPStatusCodes.localizedDescription(for: statusCode))
+            }
+            throw ServerError.badServerResponse(reason: "Server returned empty response (HTTP \(statusCode))", jsonPayload: "0 bytes")
         }
 
         if let payloadString = formatPayload(data) {
