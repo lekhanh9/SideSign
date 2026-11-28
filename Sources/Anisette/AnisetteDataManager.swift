@@ -586,8 +586,13 @@ public final class AnisetteDataManager: @unchecked Sendable {
            existing.config.storageDirectory.standardizedFileURL == storageDir.standardizedFileURL {
             return existing
         }
-        // Always provision iOS `adid` with its native iOS hardware/OS identity (`detected.*`)
-        // so Apple MidService finishMachineProvisioning succeeds with HTTP 200.
+        // Always provision iOS `adid` with its native iOS ClientInfo/User-Agent (`detected.*`)
+        // so Apple MidService finishMachineProvisioning succeeds with HTTP 200, while using the
+        // 36-char UUID + Base64(UUID) identity format expected by GrandSlam for macOS ClientInfo
+        // (avoids post-2FA -22410 caused by pairing a 40-char iPhone hex UDID with <MacBookPro...>).
+        let resolvedDeviceID = (headers?.deviceID?.isEmpty == false ? headers?.deviceID : nil) ?? UUID().uuidString.uppercased()
+        let resolvedLocalUserID = (headers?.localUserID?.isEmpty == false ? headers?.localUserID : nil)
+            ?? Data(resolvedDeviceID.utf8).base64EncodedString()
         let resolvedLocale = (headers?.locale?.isEmpty == false ? headers?.locale : nil) ?? detected.locale
         let resolvedTimeZone = (headers?.timeZone?.isEmpty == false ? headers?.timeZone : nil) ?? detected.timeZone
         let resolvedSerial = (headers?.serialNumber?.isEmpty == false ? headers?.serialNumber : nil) ?? "0"
@@ -595,8 +600,8 @@ public final class AnisetteDataManager: @unchecked Sendable {
         let config = AnisetteClientConfig(
             binariesDirectory: binsDir,
             storageDirectory: storageDir,
-            deviceID: detected.deviceID,
-            localUserID: detected.localUserID,
+            deviceID: resolvedDeviceID,
+            localUserID: resolvedLocalUserID,
             clientInfo: detected.clientInfo,
             userAgent: detected.userAgent,
             serialNumber: resolvedSerial,

@@ -204,6 +204,8 @@ public extension DeveloperPortal {
                     verificationHandler: verificationHandler,
                     codeAlreadySent: pushedCode
                 )
+                // Allow Apple GSA session trust state to propagate after 2FA validation
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
                 let refreshedAnisette = (try? await anisetteRefresher?()) ?? anisetteData
                 return try await PushedCodeState.$handled.withValue(PushedCodeState.handled || pushedCode) {
                     try await authenticate(
@@ -353,6 +355,9 @@ public extension DeveloperPortal {
         if let allHeaders = request.allHTTPHeaderFields {
             verboseLog("[SideSign] sendAuthenticationRequest HTTP headers: \(prettyJSONString(from: sanitizeHeadersForLogging(allHeaders)))")
         }
+        if let cpd = requestParameters["cpd"] as? [String: any Sendable] {
+            verboseLog("[SideSign] sendAuthenticationRequest cpd (o=\(requestParameters["o"] ?? "?")): \(prettyJSONString(from: cpd))")
+        }
 
         let (data, response): (Data, URLResponse)
         do {
@@ -387,6 +392,7 @@ public extension DeveloperPortal {
         if errorCode != 0 {
             let errorDesc = status["em"] as? String
             debugLog("[SideSign] Auth endpoint returned error code \(errorCode): \(errorDesc ?? "No error message")")
+            verboseLog("[SideSign] Auth endpoint error Status dict: \(prettyJSONString(from: status))")
             switch errorCode {
             case GrandSlamAuthErrorCodes.incorrectCredentials:
                 throw DeveloperPortalError.incorrectCredentials(cause: errorDesc)
