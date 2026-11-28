@@ -266,7 +266,16 @@ public extension DeveloperPortal {
             throw DeveloperPortalError.authenticationHandshakeFailed(cause: "Failed to compute apptokens checksum")
         }
 
-        let tokenAnisette = (try? await anisetteRefresher?()) ?? anisetteData
+        let rawTokenAnisette = (try? await anisetteRefresher?()) ?? anisetteData
+        let tokenAnisette: AnisetteData
+        if app == Constants.GrandSlam.authApp {
+            tokenAnisette = macClaimedAnisette(from: rawTokenAnisette)
+            if tokenAnisette.clientInfo != rawTokenAnisette.clientInfo {
+                debugLog("[SideSign] 2-Phase Split: switching apptokens/developer-portal client claim from \(rawTokenAnisette.clientInfo) to \(tokenAnisette.clientInfo)")
+            }
+        } else {
+            tokenAnisette = rawTokenAnisette
+        }
         let tokenClientDictionary = buildClientDictionary(anisetteData: tokenAnisette)
 
         let appTokensParameters: [String: any Sendable] = [
@@ -284,6 +293,7 @@ public extension DeveloperPortal {
             parameters: appTokensParameters,
             sessionKey: sessionKey,
             anisetteData: tokenAnisette,
+            xcodeVersion: xcodeVersion,
             context: twoFactorAuthContext,
             verificationHandler: verificationHandler
         )
@@ -299,6 +309,34 @@ public extension DeveloperPortal {
         )
         let account = try await fetchAccount(session: session)
         return AuthSession(account: account, session: session)
+    }
+
+    private func macClaimedAnisette(from base: AnisetteData) -> AnisetteData {
+        let isMacClaim = base.clientInfo.contains("<Mac") || base.clientInfo.contains("Mac OS X;")
+        let normalizedClientInfo: String
+        let normalizedUserAgent: String
+        if !isMacClaim {
+            normalizedClientInfo = AnisetteConstants.defaultClientInfo
+            normalizedUserAgent = AnisetteConstants.defaultUserAgent
+        } else if base.clientInfo.contains("<macOS;") {
+            normalizedClientInfo = base.clientInfo.replacingOccurrences(of: "<macOS;", with: "<Mac OS X;")
+            normalizedUserAgent = base.userAgent
+        } else {
+            return base
+        }
+        return AnisetteData(
+            machineID: base.machineID,
+            oneTimePassword: base.oneTimePassword,
+            localUserID: base.localUserID,
+            routingInfo: base.routingInfo,
+            deviceID: base.deviceID,
+            serialNumber: base.serialNumber,
+            clientInfo: normalizedClientInfo,
+            userAgent: normalizedUserAgent,
+            clientTime: base.clientTime,
+            locale: base.locale,
+            timeZone: base.timeZone
+        )
     }
 
     private func buildClientDictionary(anisetteData: AnisetteData) -> [String: any Sendable] {
@@ -327,7 +365,11 @@ public extension DeveloperPortal {
         ]
     }
 
-    func sendAuthenticationRequest(parameters requestParameters: [String: any Sendable], anisetteData: AnisetteData) async throws -> [String: any Sendable] {
+    func sendAuthenticationRequest(
+        parameters requestParameters: [String: any Sendable],
+        anisetteData: AnisetteData,
+        xcodeVersion: String? = nil
+    ) async throws -> [String: any Sendable] {
         let requestURL = Constants.URLs.grandSlamAuth
         let h = customHeaders
 
@@ -342,14 +384,26 @@ public extension DeveloperPortal {
         request.httpMethod = "POST"
         request.httpBody = plistData
 
-        let gsUserAgent = !h.grandSlam.userAgent.isEmpty ? h.grandSlam.userAgent : anisetteData.userAgent
-        let headers: [String: String] = [
-            "Content-Type": "text/x-xml-plist",
+        let isAppTokens = (requestParameters["o"] as? String) == "apptokens"
+        let gsUserAgent: String
+        if isAppTokens {
+            gsUserAgent = !anisetteData.userAgent.isEmpty ? anisetteData.userAgent : AnisetteConstants.defaultUserAgent
+        } else {
+            gsUserAgent = !h.grandSlam.userAgent.isEmpty ? h.grandSlam.userAgent : anisetteData.userAgent
+        }
+        var headers: [String: String] = [
+            "Content-Type": "text/xml",
+            "Accept": "text/x-xml-plist",
             "X-MMe-Client-Info": anisetteData.clientInfo,
-            "Accept": "*/*",
+            "X-Apple-I-MD-M": anisetteData.machineID,
+            "X-Mme-Device-Id": anisetteData.deviceID,
             "User-Agent": gsUserAgent,
             "Connection": "close"
         ]
+        if isAppTokens {
+            headers["X-Apple-App-Info"] = h.grandSlam.authApp
+            headers["X-Xcode-Version"] = xcodeVersion ?? "27.0 (27A5218g)"
+        }
         headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
 
         if let allHeaders = request.allHTTPHeaderFields {
@@ -423,12 +477,13 @@ public extension DeveloperPortal {
         parameters: [String: any Sendable],
         sessionKey: Data,
         anisetteData: AnisetteData,
+        xcodeVersion: String,
         context: TwoFactorAuthContext,
         verificationHandler: VerificationHandler?
     ) async throws -> FetchedAuthToken {
         var responseDictionary: [String: any Sendable]
         do {
-            responseDictionary = try await sendAuthenticationRequest(parameters: parameters, anisetteData: anisetteData)
+            responseDictionary = try await sendAuthenticationRequest(parameters: parameters, anisetteData: anisetteData, xcodeVersion: xcodeVersion)
         } catch DeveloperPortalError.stepUpTwoFactorRequired(let cause) {
             guard let verificationHandler else {
                 debugLog("[SideSign] Step-up 2FA (-22411) required but no verificationHandler provided")
@@ -474,7 +529,7 @@ public extension DeveloperPortal {
             try? await Task.sleep(nanoseconds: 1_000_000_000)
 
             debugLog("[SideSign] Retrying apptokens request after step-up 2FA...")
-            responseDictionary = try await sendAuthenticationRequest(parameters: parameters, anisetteData: anisetteData)
+            responseDictionary = try await sendAuthenticationRequest(parameters: parameters, anisetteData: anisetteData, xcodeVersion: xcodeVersion)
         }
 
         guard let encryptedToken = responseDictionary["et"] as? Data else {

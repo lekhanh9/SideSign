@@ -533,13 +533,13 @@ public final class AnisetteDataManager: @unchecked Sendable {
             try await client.prepareAndInitialize(from: source)
         }
 
-        // Provisioning inside AnisetteClient uses native iOS identity (`detected.clientInfo` /
-        // `detected.userAgent` / `detected.deviceID` / `detected.localUserID`) so Apple's
-        // finishMachineProvisioning accepts iOS `adid`'s CPIM with HTTP 200.
-        // For GrandSlam auth (`com.apple.gs.xcode.auth`), present the macOS ClientInfo
-        // (matching ReProvision Again's iOS-AuthKit + macOS-ClientInfo pattern).
+        // Provisioning and Phase 1 GrandSlam auth (`init`/`complete`/2FA) MUST match the
+        // native iOS platform of CoreADI (`adid`) (`detected.clientInfo`) so Apple's
+        // finishMachineProvisioning returns HTTP 200 and post-2FA `init`/`complete` avoid -22410.
+        // Phase 2 (`o = "apptokens"` for `com.apple.gs.xcode.auth` + Developer Portal) switches
+        // to the current Mac client claim inside `DeveloperPortal.authenticate`.
         var customDict: [String: String] = [:]
-        let gsClientInfo = (headers?.clientInfo?.isEmpty == false ? headers?.clientInfo : nil) ?? Constants.Anisette.defaultClientInfo
+        let gsClientInfo = (headers?.clientInfo?.isEmpty == false ? headers?.clientInfo : nil) ?? detected.clientInfo
         customDict["X-MMe-Client-Info"] = gsClientInfo
         customDict["X-Mme-Client-Info"] = gsClientInfo
         if let serial = headers?.serialNumber, !serial.isEmpty { customDict["X-Apple-I-SRL-NO"] = serial }
@@ -552,7 +552,7 @@ public final class AnisetteDataManager: @unchecked Sendable {
             customHeaders: customDict
         )
 
-        let resolvedUA = (headers?.userAgent?.isEmpty == false ? headers?.userAgent : nil) ?? Constants.Anisette.defaultUserAgent
+        let resolvedUA = (headers?.userAgent?.isEmpty == false ? headers?.userAgent : nil) ?? detected.userAgent
         let result = AnisetteData(
             machineID: generated.machineID,
             oneTimePassword: generated.oneTimePassword,

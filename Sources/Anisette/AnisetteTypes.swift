@@ -10,12 +10,13 @@ import AnisetteToolkit
 
 public enum AnisetteConstants {
     // Apple GrandSlam's `com.apple.gs.xcode.auth` apptokens endpoint rejects non-macOS
-    // client info (including iOS/Android/Windows) with error -80046 since Oct 2026.
-    // Match the proven macOS AuthKit/akd profile used by working v3 Mac Anisette servers.
+    // client info (including iOS/Android/Windows) with error -80046 since Oct 2026,
+    // legacy macOS 10.12.6 with -22410, and lowercase `macOS;` at the edge with HTTP 503
+    // since Nov 20 2026. Keep the verified current `Mac OS X;` + macOS 27.x CFNetwork/Darwin pair.
     public static let defaultClientInfo =
-        "<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+        "<Mac14,15> <Mac OS X;27.0.1;26A434> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
     public static let defaultUserAgent =
-        "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0"
+        "akd/1.0 CFNetwork/3896.200.31 Darwin/27.0.0"
 
     public enum URLs {
         public static let grandSlamLookup = URL(string: "https://gsa.apple.com/grandslam/GsService2/lookup")!
