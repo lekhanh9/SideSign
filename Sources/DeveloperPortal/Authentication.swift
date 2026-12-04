@@ -13,6 +13,32 @@ private enum PushedCodeState {
     @TaskLocal static var handled = false
 }
 
+// MARK: - Two-Phase Identity Model (IMPORTANT)
+//
+// SideSign intentionally uses a 2-phase identity split:
+//
+//   Phase 1 (SRP auth):
+//     o = "init" / "complete" / 2FA validation
+//     → MUST use the NATIVE iOS identity that provisioned `adi.pb`
+//       (anisetteData.clientInfo / anisetteData.userAgent from ODA).
+//       Apple binds `X-Apple-I-MD-M` to the platform used during
+//       `finishMachineProvisioning`. Any mismatch (e.g. Mac UA + iOS
+//       ClientInfo) → -1000 / "incorrect password".
+//
+//   Phase 2 (apptokens):
+//     o = "apptokens" for `com.apple.gs.xcode.auth`
+//     → Apple only issues Xcode auth tokens to macOS clients.
+//       We fake a Mac claim via `macClaimedAnisette(from:)` which
+//       swaps clientInfo + userAgent to the verified macOS pair
+//       (AnisetteConstants.defaultClientInfo / defaultUserAgent).
+//       This is allowed because `apptokens` does not strict-bind
+//       the client claim to the adi.pb platform.
+//
+// Rule of thumb:
+//   - Before `macClaimedAnisette` → iOS identity (Phase 1)
+//   - After  `macClaimedAnisette` → Mac identity (Phase 2)
+//   Never let the Mac claim leak back into Phase 1.
+
 public extension DeveloperPortal {
 
     func authenticate(appleID unsanitizedAppleID: String,
@@ -262,11 +288,16 @@ public extension DeveloperPortal {
 
         let petToken = Self.extractPETToken(from: decryptedDictionary)
         let app = customHeaders.grandSlam.authApp
+
+        // PHASE 2 START: swap iOS identity → macOS claim for apptokens endpoint.
+        // `apptokens` for com.apple.gs.xcode.auth only issues to macOS clients.
+        // This is the ONLY place where we intentionally violate the native iOS identity.
         let rawTokenAnisette = (try? await anisetteRefresher?()) ?? anisetteData
         let tokenAnisette = (app == Constants.GrandSlam.authApp) ? macClaimedAnisette(from: rawTokenAnisette) : rawTokenAnisette
         if tokenAnisette.clientInfo != rawTokenAnisette.clientInfo {
             debugLog("[SideSign] 2-Phase Split: switching apptokens/developer-portal client claim from \(rawTokenAnisette.clientInfo) to \(tokenAnisette.clientInfo)")
         }
+        // PHASE 2 END
 
         let fetchedToken = try await requestAppToken(
             app: app,
@@ -322,6 +353,8 @@ public extension DeveloperPortal {
 
         let app = customHeaders.grandSlam.authApp
         let baseAnisette = anisetteData ?? currentSession.anisetteData
+
+        // Phase 2 only: apptokens endpoint requires macOS claim (same as in authenticate()).
         let tokenAnisette = (app == Constants.GrandSlam.authApp) ? macClaimedAnisette(from: baseAnisette) : baseAnisette
 
         var lastError: Error?
@@ -458,6 +491,7 @@ public extension DeveloperPortal {
         return sanitized
     }
 
+    /// Never call this for SRP init/complete/2FA — those must keep the native iOS identity.
     private func macClaimedAnisette(from base: AnisetteData) -> AnisetteData {
         let sanitized = sanitizeHTTPHeaderValue(base.clientInfo)
         let isMacClaim = sanitized.contains("<Mac") || sanitized.contains("Mac OS X;")
@@ -491,8 +525,7 @@ public extension DeveloperPortal {
     }
 
     private func buildClientDictionary(anisetteData: AnisetteData) -> [String: any Sendable] {
-        // Apple GrandSlam GsService2 expects X-Apple-I-MD-RINFO inside cpd as an integer (<integer>),
-        // matching native AuthKit / ReProvision _grandSlamClientData behavior.
+        /// Apple GrandSlam GsService2 expects X-Apple-I-MD-RINFO inside cpd as an integer (<integer>),
         let trimmedRinfo = anisetteData.routingInfo.trimmingCharacters(in: .whitespacesAndNewlines)
         let rinfoValue: any Sendable = Int64(trimmedRinfo) ?? anisetteData.routingInfo
         let safeClientInfo = sanitizeHTTPHeaderValue(anisetteData.clientInfo)
@@ -537,14 +570,11 @@ public extension DeveloperPortal {
         request.httpBody = plistData
 
         let isAppTokens = (requestParameters["o"] as? String) == "apptokens"
-        let gsUserAgent: String
-        if isAppTokens {
-            let ua = sanitizeHTTPHeaderValue(anisetteData.userAgent)
-            gsUserAgent = !ua.isEmpty ? ua : AnisetteConstants.defaultUserAgent
-        } else {
-            let ua = sanitizeHTTPHeaderValue(!h.grandSlam.userAgent.isEmpty ? h.grandSlam.userAgent : anisetteData.userAgent)
-            gsUserAgent = !ua.isEmpty ? ua : AnisetteConstants.defaultUserAgent
-        }
+
+       // imma tired of this don't make me cry
+        let sanitizedUA = sanitizeHTTPHeaderValue(anisetteData.userAgent)
+        let gsUserAgent: String = !sanitizedUA.isEmpty ? sanitizedUA : AnisetteConstants.defaultUserAgent
+
         var headers: [String: String] = [
             "Content-Type": "text/xml",
             "Accept": "text/x-xml-plist",
@@ -1111,8 +1141,9 @@ public extension DeveloperPortal {
         verifyRequest.httpMethod = "POST"
         verifyRequest.httpBody = Data()
         verifyRequest.setValue(code, forHTTPHeaderField: "security-code")
-        let ua = !customHeaders.grandSlam.userAgent.isEmpty ? customHeaders.grandSlam.userAgent : context.anisetteData.userAgent
-        verifyRequest.setValue(ua, forHTTPHeaderField: "User-Agent")
+        // useragent for ios
+        let ua = sanitizeHTTPHeaderValue(context.anisetteData.userAgent)
+        verifyRequest.setValue(!ua.isEmpty ? ua : AnisetteConstants.defaultUserAgent, forHTTPHeaderField: "User-Agent")
         verifyRequest.setValue(context.dsid, forHTTPHeaderField: "X-Apple-I-DSID")
 
         if let allHeaders = verifyRequest.allHTTPHeaderFields {
@@ -1218,12 +1249,16 @@ public extension DeveloperPortal {
 
         var request = URLRequest(url: url)
         let a = context.anisetteData
-        let h = customHeaders
+        let h = customHeaderútomHeaders
+        // client info
+        let ua = sanitizeHTTPHeaderValue(a.userAgent)
+        let gsUA = !ua.isEmpty ? ua : AnisetteConstants.defaultUserAgent
+
         let headers: [String: String] = [
             "Accept": "application/x-buddyml",
             "Accept-Language": "en-us",
             "Content-Type": "application/x-plist",
-            "User-Agent": h.developerServices.userAgent,
+            "User-Agent": gsUA,
             "X-Apple-App-Info": h.grandSlam.authApp,
             "X-Xcode-Version": context.xcodeVersion,
             "X-Apple-Identity-Token": encodedIdentityToken,
