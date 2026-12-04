@@ -1,13 +1,12 @@
 {
-  "originHash" : "39a2c6b3c259abd83e4c3be28cc2ffe6cd1d43fb0fab9246df174eef62cbd64e",
   "pins" : [
     {
-      "identity" : "anisettekit",
+      "identity" : "anisettetoolkit",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/lekhanh9/AnisetteKit.git",
+      "location" : "https://github.com/lekhanh9/AnisetteToolkit.git",
       "state" : {
-        "branch" : "main",
-        "revision" : "bbff920d571215b4b2c638492b8fbbb7ed8975e7"
+        "branch" : "master",
+        "revision" : "e47d9f3b2471034c941e021769fdf772aa7830ac"
       }
     },
     {

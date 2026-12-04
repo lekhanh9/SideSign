@@ -7,15 +7,14 @@
 //
 
 import Foundation
-import AnisetteKit
 
 public enum Constants {
-    // https://gsa.apple.com/grandslam/GsService2
+    // https://gsa.apple.com/grandslam/GsService2/
     public enum GrandSlam {
         public static let service        = "iCloud"
         public static let headerVersion  = "1.0.1"
         public static let authApp        = "com.apple.gs.xcode.auth"
-        public static let userAgent      = "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0"
+        public static let userAgent      = "akd/1.0 CFNetwork/3896.200.31 Darwin/27.0.0"
     }
 
     // https://idmsa.apple.com/appleauth/auth/devices
@@ -45,7 +44,7 @@ public enum Constants {
         public static let developerPortalV1Base     = URL(string: "https://developer.apple.com/services-account/\(Constants.DeveloperServices.servicesProtocolVersion)/")!
         public static let certificatesDeveloperServices2 = URL(string: "certificates", relativeTo: developerServicesV1Base)!
         public static let certificatesDeveloperPortal    = URL(string: "certificates", relativeTo: developerPortalV1Base)!
-        public static let grandSlamAuth             = URL(string: "https://gsa.apple.com/grandslam/GsService2")!
+        public static let grandSlamAuth             = URL(string: "https://gsa.apple.com/grandslam/GsService2/")!
         public static let grandSlamValidate         = URL(string: "https://gsa.apple.com/grandslam/GsService2/validate")!
         public static let trustedDevice             = URL(string: "https://gsa.apple.com/auth/verify/trusteddevice")!
         public static let phoneBase                 = "https://gsa.apple.com/auth/verify/phone"

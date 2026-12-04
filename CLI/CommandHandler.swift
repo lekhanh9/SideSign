@@ -10,7 +10,6 @@ import Foundation
 import SideSign
 import CodeSignKit
 import GSACryptoKit
-import AnisetteKit
 
 public enum CommandHandler {
 

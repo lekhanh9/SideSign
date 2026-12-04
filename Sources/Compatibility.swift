@@ -9,6 +9,8 @@
 import Foundation
 import CodeSignKit
 
+public typealias MachOParser = CodeSignKit.MachOParser
+
 public typealias AltSign                    = SideSignLogging
 public typealias ALTLogging                 = SideSignLogging
 public typealias ALTAccount                 = Account

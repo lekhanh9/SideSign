@@ -98,4 +98,51 @@ struct SideSignTests {
         let decompressed = try reader.readCurrentFile()
         #expect(decompressed == testContent)
     }
+
+    @Test
+    func tokenExpiryAndSessionDetection() throws {
+        let now = Date(timeIntervalSince1970: 1_764_320_000)
+
+        let durationResult = DeveloperPortal.extractTokenExpiry(from: ["duration": 28800], now: now)
+        #expect(durationResult.timeToLive == 28800)
+        #expect(durationResult.expirationDate == now.addingTimeInterval(28800))
+
+        let expiryDate = now.addingTimeInterval(3600)
+        let expiryResult = DeveloperPortal.extractTokenExpiry(from: ["expiry": expiryDate], now: now)
+        #expect(expiryResult.expirationDate == expiryDate)
+        #expect(expiryResult.timeToLive == 3600)
+
+        let pet = DeveloperPortal.extractPETToken(from: ["t": ["com.apple.gs.idms.pet": ["token": "PET-123"]]])
+        #expect(pet == "PET-123")
+
+        #expect(DeveloperPortal.isSessionExpiredError(ServerError.underlyingError(code: 1100, message: "Your session has expired. Please log in.")))
+        #expect(DeveloperPortal.isSessionExpiredError(ServerError.underlyingError(code: -1, message: "Your session has expired. Please log in.")))
+        #expect(!DeveloperPortal.isSessionExpiredError(ServerError.underlyingError(code: 35, message: "Maximum certificates reached")))
+
+        let legacyJSON = """
+        {
+          "dsid": "123456",
+          "authToken": "tok",
+          "anisetteData": {
+            "machineID": "mid",
+            "oneTimePassword": "otp",
+            "localUserID": "lu",
+            "routingInfo": "17106176",
+            "deviceID": "dev",
+            "serialNumber": "0",
+            "clientInfo": "<Mac14,15> <Mac OS X;27.0.1;26A434> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
+            "userAgent": "akd/1.0 CFNetwork/3896.200.31 Darwin/27.0.0",
+            "clientTime": "2026-11-28T00:00:00Z",
+            "locale": "en_US",
+            "timeZone": "UTC"
+          },
+          "xcodeVersion": "26.0 (26A242)"
+        }
+        """.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(Session.self, from: legacyJSON)
+        #expect(decoded.dsid == "123456")
+        #expect(decoded.idmsToken == nil)
+        #expect(decoded.sessionKey == nil)
+        #expect(decoded.tokenCookie == nil)
+    }
 }

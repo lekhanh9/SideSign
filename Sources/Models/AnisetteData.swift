@@ -7,7 +7,6 @@
 //
 
 import Foundation
-import AnisetteKit
 
 public struct AnisetteData: Sendable, Codable, Equatable, Hashable {
     public var machineID: String
